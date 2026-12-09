@@ -5,6 +5,10 @@
 [build.environment]
   NODE_VERSION = "20"
 
+[functions]
+  directory = "netlify/functions"
+  node_bundler = "esbuild"
+
 # Cache Vite hashed static assets aggressively
 [[headers]]
   for = "/assets/*"
@@ -18,15 +22,29 @@
     X-Content-Type-Options = "nosniff"
     Referrer-Policy = "strict-origin-when-cross-origin"
 
-# Optional API proxy: if you prefer same-origin /api/* calls instead of setting
-# VITE_API_BASE_URL in Netlify Site Settings -> Environment Variables, uncomment
-# the block below and replace YOUR_BACKEND_URL with your Render / Railway / Cloud Run URL.
+# Optional external backend proxy: if you also deploy server.ts on Render / Railway / Cloud Run
+# and prefer same-origin /api/* calls instead of Netlify Functions, uncomment the block below
+# and place it above the Netlify Functions redirects.
 #
 # [[redirects]]
 #   from = "/api/*"
 #   to = "https://YOUR_BACKEND_URL/api/:splat"
 #   status = 200
 #   force = true
+
+# Route authentication API calls directly to Netlify Functions (always returns JSON)
+[[redirects]]
+  from = "/api/auth/*"
+  to = "/.netlify/functions/auth/:splat"
+  status = 200
+  force = true
+
+# Route remaining /api/* calls to JSON fallback function so API routes never return HTML
+[[redirects]]
+  from = "/api/*"
+  to = "/.netlify/functions/api-fallback/:splat"
+  status = 200
+  force = true
 
 # SPA fallback so deep links and query routes (?room=..., ?replay=...) always load index.html
 [[redirects]]

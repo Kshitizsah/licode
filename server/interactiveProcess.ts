@@ -3,8 +3,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import * as esbuild from 'esbuild';
-import type { ExecutionFileInput } from './codeRunner';
-import { isPathConfined, normalizeWorkspacePath } from './workspaceUtils';
+import type { ExecutionFileInput } from './codeRunner.ts';
+import { isPathConfined, normalizeWorkspacePath } from './workspaceUtils.ts';
 
 export interface InteractiveRunSession {
   sendStdin: (line: string) => void;

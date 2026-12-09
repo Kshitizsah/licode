@@ -38,6 +38,7 @@ import type {
 } from './types';
 import { isAllowedOAuthOrigin, resolveWsUrl } from './utils/apiConfig';
 import { getLanguageById } from './utils/languages';
+import { safeParseJsonResponse } from './utils/safeJson';
 
 const NAV_ITEMS: Array<{ id: WorkspaceView; label: string; icon: React.ComponentType<{ className?: string }> }> = [
   { id: 'landing', label: 'Overview & Guide', icon: Home },
@@ -101,13 +102,13 @@ export default function App() {
   const fetchAuthStatus = useCallback(async (tokenOverride?: string | null) => {
     const token = tokenOverride !== undefined ? tokenOverride : authToken;
     try {
-      const headers: Record<string, string> = {};
+      const headers: Record<string, string> = { Accept: 'application/json' };
       if (token) headers.Authorization = `Bearer ${token}`;
-      const res = await fetch('/api/auth/status', { headers });
-      if (res.ok) {
-        const data = (await res.json()) as AuthStatusResponse;
-        setAuthStatus(data);
-        if (data.user) setCurrentUser(data.user);
+      const res = await fetch('/api/auth/status', { credentials: 'same-origin', headers });
+      const parsed = await safeParseJsonResponse<AuthStatusResponse>(res);
+      if (parsed.ok && parsed.data) {
+        setAuthStatus(parsed.data);
+        if (parsed.data.user) setCurrentUser(parsed.data.user);
       }
     } catch {
       // Ignore transient boot error
@@ -117,12 +118,12 @@ export default function App() {
   const fetchRepos = useCallback(async (tokenOverride?: string | null) => {
     const token = tokenOverride !== undefined ? tokenOverride : authToken;
     try {
-      const headers: Record<string, string> = {};
+      const headers: Record<string, string> = { Accept: 'application/json' };
       if (token) headers.Authorization = `Bearer ${token}`;
-      const res = await fetch('/api/repos', { headers });
-      if (res.ok) {
-        const data = await res.json();
-        const list = (data.repositories ?? []) as RepositoryItem[];
+      const res = await fetch('/api/repos', { credentials: 'same-origin', headers });
+      const parsed = await safeParseJsonResponse<{ repositories?: RepositoryItem[] }>(res);
+      if (parsed.ok && parsed.data) {
+        const list = parsed.data.repositories ?? [];
         setRepositories(list);
         const match = list.find((r) => r.id === activeRepoRef.current) || list[0];
         if (match && match.id !== activeRepoRef.current) {
@@ -136,10 +137,13 @@ export default function App() {
 
   const fetchPlugins = useCallback(async () => {
     try {
-      const res = await fetch('/api/plugins');
-      if (res.ok) {
-        const data = await res.json();
-        setPlugins(data.plugins ?? []);
+      const res = await fetch('/api/plugins', {
+        credentials: 'same-origin',
+        headers: { Accept: 'application/json' },
+      });
+      const parsed = await safeParseJsonResponse<{ plugins?: PluginItem[] }>(res);
+      if (parsed.ok && parsed.data) {
+        setPlugins(parsed.data.plugins ?? []);
       }
     } catch {
       // Ignore
@@ -148,10 +152,13 @@ export default function App() {
 
   const fetchIntegrations = useCallback(async () => {
     try {
-      const res = await fetch('/api/integrations');
-      if (res.ok) {
-        const data = await res.json();
-        setIntegrations(data.integrations ?? []);
+      const res = await fetch('/api/integrations', {
+        credentials: 'same-origin',
+        headers: { Accept: 'application/json' },
+      });
+      const parsed = await safeParseJsonResponse<{ integrations?: IntegrationItem[] }>(res);
+      if (parsed.ok && parsed.data) {
+        setIntegrations(parsed.data.integrations ?? []);
       }
     } catch {
       // Ignore
@@ -160,10 +167,13 @@ export default function App() {
 
   const fetchDashboard = useCallback(async () => {
     try {
-      const res = await fetch('/api/dashboard');
-      if (res.ok) {
-        const data = (await res.json()) as DashboardPayload;
-        setDashboard(data);
+      const res = await fetch('/api/dashboard', {
+        credentials: 'same-origin',
+        headers: { Accept: 'application/json' },
+      });
+      const parsed = await safeParseJsonResponse<DashboardPayload>(res);
+      if (parsed.ok && parsed.data) {
+        setDashboard(parsed.data);
       }
     } catch {
       // Ignore
@@ -365,6 +375,21 @@ export default function App() {
     []
   );
 
+  const handleAuthenticated = useCallback(
+    (token: string, user: UserProfile, meta?: { claimedAdmin?: boolean }) => {
+      setAuthToken(token);
+      setCurrentUser(user);
+      fetchAuthStatus(token);
+      fetchRepos(token);
+      fetchDashboard();
+      if (meta?.claimedAdmin || user.role === 'admin') {
+        setActiveView('dashboard');
+        window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
+      }
+    },
+    [fetchAuthStatus, fetchRepos, fetchDashboard]
+  );
+
   if (activeView === 'landing') {
     return (
       <>
@@ -379,12 +404,7 @@ export default function App() {
           open={authModalOpen}
           onClose={() => setAuthModalOpen(false)}
           authStatus={authStatus}
-          onAuthenticated={(token, user) => {
-            setAuthToken(token);
-            setCurrentUser(user);
-            fetchAuthStatus(token);
-            fetchRepos(token);
-          }}
+          onAuthenticated={handleAuthenticated}
         />
       </>
     );
@@ -609,12 +629,7 @@ export default function App() {
         open={authModalOpen}
         onClose={() => setAuthModalOpen(false)}
         authStatus={authStatus}
-        onAuthenticated={(token, user) => {
-          setAuthToken(token);
-          setCurrentUser(user);
-          fetchAuthStatus(token);
-          fetchRepos(token);
-        }}
+        onAuthenticated={handleAuthenticated}
       />
     </div>
   );

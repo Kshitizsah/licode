@@ -2,15 +2,18 @@ import React, { useEffect, useState } from 'react';
 import { Github, KeyRound, ShieldCheck, X } from 'lucide-react';
 import { toast } from 'sonner';
 import type { AuthStatusResponse, UserProfile } from '../types';
+import { safeParseJsonResponse } from '../utils/safeJson';
 
 interface AuthModalProps {
   open: boolean;
   onClose: () => void;
   authStatus: AuthStatusResponse | null;
-  onAuthenticated: (token: string, user: UserProfile) => void;
+  onAuthenticated: (token: string, user: UserProfile, meta?: { claimedAdmin?: boolean }) => void;
 }
 
 type AuthTab = 'login' | 'register' | 'claim-admin';
+
+const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 
 export function AuthModal({ open, onClose, authStatus, onAuthenticated }: AuthModalProps) {
   const [tab, setTab] = useState<AuthTab>('login');
@@ -34,9 +37,48 @@ export function AuthModal({ open, onClose, authStatus, onAuthenticated }: AuthMo
 
   if (!open) return null;
 
+  const validateForm = (): string | null => {
+    const trimmedEmail = email.trim();
+    if (tab === 'claim-admin' || tab === 'register') {
+      const trimmedName = name.trim();
+      if (trimmedName.length < 2) {
+        return 'Full name must be at least 2 characters.';
+      }
+      if (trimmedName.length > 80) {
+        return 'Full name must be 80 characters or fewer.';
+      }
+    }
+    if (!EMAIL_PATTERN.test(trimmedEmail)) {
+      return 'Please enter a valid work email address.';
+    }
+    if (tab === 'login') {
+      if (!password) {
+        return 'Password is required.';
+      }
+    } else {
+      if (password.length < 8) {
+        return 'Password must be at least 8 characters.';
+      }
+      if (password.length > 128) {
+        return 'Password must be 128 characters or fewer.';
+      }
+    }
+    if (tab === 'claim-admin' && authStatus?.adminPasscodeConfigured && !passcode.trim()) {
+      return 'Admin setup passcode is required.';
+    }
+    return null;
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+
+    const validationError = validateForm();
+    if (validationError) {
+      setError(validationError);
+      return;
+    }
+
     setSubmitting(true);
 
     const endpoint =
@@ -49,20 +91,45 @@ export function AuthModal({ open, onClose, authStatus, onAuthenticated }: AuthMo
     try {
       const res = await fetch(endpoint, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
         body: JSON.stringify({
           name: name.trim(),
-          email: email.trim(),
+          email: email.trim().toLowerCase(),
           password,
           passcode: passcode.trim() || undefined,
         }),
       });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || 'Authentication failed.');
+
+      const parsed = await safeParseJsonResponse<{
+        token?: string;
+        user?: UserProfile;
+        error?: string;
+      }>(res);
+
+      if (!parsed.ok || !parsed.data) {
+        throw new Error(parsed.error || 'Authentication failed.');
       }
-      onAuthenticated(data.token, data.user);
-      toast.success(`Signed in as ${data.user.name} (${data.user.role}).`);
+
+      const { token, user } = parsed.data;
+      if (!token || !user) {
+        throw new Error('Server returned an incomplete authentication response.');
+      }
+
+      const claimedAdmin = tab === 'claim-admin';
+      setName('');
+      setEmail('');
+      setPassword('');
+      setPasscode('');
+      onAuthenticated(token, user, { claimedAdmin });
+      toast.success(
+        claimedAdmin
+          ? `Workspace Admin created for ${user.name}. Redirecting to Admin Dashboard.`
+          : `Signed in as ${user.name} (${user.role}).`
+      );
       onClose();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to authenticate.');
@@ -74,13 +141,16 @@ export function AuthModal({ open, onClose, authStatus, onAuthenticated }: AuthMo
   const handleGitHubOAuth = async () => {
     setError(null);
     try {
-      const res = await fetch('/api/auth/oauth/github/url');
-      const data = await res.json();
-      if (!res.ok) {
-        setError(data.error || 'GitHub OAuth is not configured on this server.');
+      const res = await fetch('/api/auth/oauth/github/url', {
+        credentials: 'same-origin',
+        headers: { Accept: 'application/json' },
+      });
+      const parsed = await safeParseJsonResponse<{ url?: string; error?: string }>(res);
+      if (!parsed.ok || !parsed.data?.url) {
+        setError(parsed.error || 'GitHub OAuth is not configured on this server.');
         return;
       }
-      const popup = window.open(data.url, 'licode_github_oauth', 'width=600,height=700');
+      const popup = window.open(parsed.data.url, 'licode_github_oauth', 'width=600,height=700');
       if (!popup) {
         setError('Please allow popups for this site to sign in with GitHub.');
       }
@@ -144,7 +214,7 @@ export function AuthModal({ open, onClose, authStatus, onAuthenticated }: AuthMo
           >
             Sign Up
           </button>
-          {(!authStatus?.adminClaimed || authStatus?.adminPasscodeConfigured) && (
+          {!authStatus?.adminClaimed && (
             <button
               type="button"
               onClick={() => {
@@ -187,7 +257,7 @@ export function AuthModal({ open, onClose, authStatus, onAuthenticated }: AuthMo
           <span className="h-px flex-1 bg-slate-200 dark:bg-slate-800" />
         </div>
 
-        <form onSubmit={handleSubmit} className="space-y-3">
+        <form onSubmit={handleSubmit} noValidate className="space-y-3">
           {tab === 'claim-admin' && (
             <div className="rounded-lg border border-blue-200 dark:border-blue-900/60 bg-blue-50/70 dark:bg-blue-950/30 p-3 text-xs text-blue-900 dark:text-blue-200">
               First-run setup: create the primary Workspace Admin account to manage repository RBAC and global user roles.

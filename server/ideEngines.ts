@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { isPathConfined, normalizeWorkspacePath } from './workspaceUtils';
+import { isPathConfined, normalizeWorkspacePath } from './workspaceUtils.ts';
 
 export interface ZipEntryInput {
   path: string;

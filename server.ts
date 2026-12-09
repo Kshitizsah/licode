@@ -11,12 +11,14 @@ import {
   isValidGitHubFilePath,
   isValidGitHubSegment,
   signSessionToken,
+  validateRegistrationInput,
   verifyPassword,
   verifySessionToken,
   type GlobalRole,
   type RepoRole,
   type SessionPayload,
-} from './server/authUtils';
+} from './server/authUtils.ts';
+import { executeClaimAdmin } from './server/claimAdminService.ts';
 import {
   DATABASE_SCHEMA_SQL,
   db,
@@ -25,24 +27,24 @@ import {
   hasAnyAdmin,
   type DbRepo,
   type DbUser,
-} from './server/db';
+} from './server/db.ts';
 import {
   analyzeAndCorrectCode,
   generateInlineCompletion,
   runCodexAssistant,
   simulateCodeInCloudSandbox,
   simulateExecutionTrace,
-} from './server/geminiService';
-import { executeWorkspaceCode } from './server/codeRunner';
-import { buildZipArchive, tracePythonWorkspace } from './server/ideEngines';
-import { getRecentLogs, writeLog, type LogLevel } from './server/logger';
-import { runInstantStaticChecks } from './server/perfEngine';
-import { attachRealtimeCollaboration } from './server/realtime';
+} from './server/geminiService.ts';
+import { executeWorkspaceCode } from './server/codeRunner.ts';
+import { buildZipArchive, tracePythonWorkspace } from './server/ideEngines.ts';
+import { getRecentLogs, writeLog, type LogLevel } from './server/logger.ts';
+import { runInstantStaticChecks } from './server/perfEngine.ts';
+import { attachRealtimeCollaboration } from './server/realtime.ts';
 import {
   buildFileTree,
   normalizeWorkspacePath,
   type WorkspaceNodeRecord,
-} from './server/workspaceUtils';
+} from './server/workspaceUtils.ts';
 
 interface AuthedRequest extends Request {
   user?: SessionPayload;
@@ -184,7 +186,7 @@ async function startServer(): Promise<void> {
 
     res.json({
       adminClaimed: hasAnyAdmin(),
-      adminPasscodeConfigured: Boolean(process.env.LICODE_ADMIN_PASSCODE),
+      adminPasscodeConfigured: Boolean(process.env.LICODE_ADMIN_PASSCODE?.trim()),
       oauth: {
         github: {
           configured: githubConfigured,
@@ -208,124 +210,76 @@ async function startServer(): Promise<void> {
   });
 
   app.post('/api/auth/claim-admin', (req: AuthedRequest, res) => {
-    const { name, email, password, passcode } = req.body ?? {};
-    const envPasscode = process.env.LICODE_ADMIN_PASSCODE?.trim();
+    const result = executeClaimAdmin(
+      db,
+      {
+        name: req.body?.name,
+        email: req.body?.email,
+        password: req.body?.password,
+        passcode: req.body?.passcode,
+      },
+      process.env.LICODE_ADMIN_PASSCODE
+    );
 
-    if (hasAnyAdmin() && !envPasscode) {
-      res.status(409).json({ error: 'Workspace admin has already been claimed. Please sign in.' });
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
       return;
     }
-
-    if (envPasscode) {
-      if (typeof passcode !== 'string' || passcode !== envPasscode) {
-        res.status(403).json({ error: 'Invalid workspace admin passcode.' });
-        return;
-      }
-    }
-
-    if (typeof name !== 'string' || name.trim().length < 2) {
-      res.status(400).json({ error: 'Name must be at least 2 characters.' });
-      return;
-    }
-    if (typeof email !== 'string' || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) {
-      res.status(400).json({ error: 'Please provide a valid email address.' });
-      return;
-    }
-    if (typeof password !== 'string' || password.length < 8) {
-      res.status(400).json({ error: 'Password must be at least 8 characters.' });
-      return;
-    }
-
-    const existing = getUserByEmail(email.trim());
-    if (existing) {
-      res.status(409).json({ error: 'An account with this email already exists.' });
-      return;
-    }
-
-    const id = crypto.randomUUID();
-    const now = new Date().toISOString();
-    const passwordHash = hashPassword(password);
-
-    db.prepare(`
-      INSERT INTO users (id, email, name, password_hash, role, provider, oauth_sub, created_at)
-      VALUES (?, ?, ?, ?, 'admin', 'local', NULL, ?)
-    `).run(id, email.trim().toLowerCase(), name.trim(), passwordHash, now);
-
-    // Assign admin ownership to existing repositories without owner
-    db.prepare('UPDATE repositories SET owner_id = ? WHERE owner_id IS NULL').run(id);
-
-    const token = signSessionToken({
-      id,
-      email: email.trim().toLowerCase(),
-      name: name.trim(),
-      role: 'admin',
-      provider: 'local',
-    });
 
     writeLog('info', 'auth', 'Initial workspace admin claimed', {
       requestId: req.requestId,
-      meta: { userId: id },
+      meta: { userId: result.user.id },
     });
 
-    res.status(201).json({
-      token,
-      user: { id, email: email.trim().toLowerCase(), name: name.trim(), role: 'admin', provider: 'local' },
+    res.status(result.status).json({
+      token: result.token,
+      user: result.user,
+      redirectTo: result.redirectTo,
     });
   });
 
   app.post('/api/auth/register', (req: AuthedRequest, res) => {
     const { name, email, password } = req.body ?? {};
-    if (typeof name !== 'string' || name.trim().length < 2) {
-      res.status(400).json({ error: 'Name must be at least 2 characters.' });
-      return;
-    }
-    if (typeof email !== 'string' || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) {
-      res.status(400).json({ error: 'Please enter a valid email address.' });
-      return;
-    }
-    if (typeof password !== 'string' || password.length < 8) {
-      res.status(400).json({ error: 'Password must be at least 8 characters.' });
+    const validation = validateRegistrationInput({ name, email, password });
+    if (!validation.ok) {
+      res.status(400).json({ error: validation.error });
       return;
     }
 
-    if (getUserByEmail(email.trim())) {
+    if (getUserByEmail(validation.email)) {
       res.status(409).json({ error: 'An account with that email already exists.' });
       return;
     }
 
     const id = crypto.randomUUID();
     const now = new Date().toISOString();
-    const passwordHash = hashPassword(password);
+    const passwordHash = hashPassword(validation.password);
     const assignedRole: GlobalRole = 'developer';
 
     db.prepare(`
       INSERT INTO users (id, email, name, password_hash, role, provider, oauth_sub, created_at)
       VALUES (?, ?, ?, ?, ?, 'local', NULL, ?)
-    `).run(id, email.trim().toLowerCase(), name.trim(), passwordHash, assignedRole, now);
+    `).run(id, validation.email, validation.name, passwordHash, assignedRole, now);
 
-    const token = signSessionToken({
+    const publicUser = {
       id,
-      email: email.trim().toLowerCase(),
-      name: name.trim(),
+      email: validation.email,
+      name: validation.name,
       role: assignedRole,
-      provider: 'local',
-    });
+      provider: 'local' as const,
+    };
+
+    const token = signSessionToken(publicUser);
 
     res.status(201).json({
       token,
-      user: {
-        id,
-        email: email.trim().toLowerCase(),
-        name: name.trim(),
-        role: assignedRole,
-        provider: 'local',
-      },
+      user: publicUser,
     });
   });
 
   app.post('/api/auth/login', (req: AuthedRequest, res) => {
     const { email, password } = req.body ?? {};
-    if (typeof email !== 'string' || typeof password !== 'string') {
+    if (typeof email !== 'string' || typeof password !== 'string' || !email.trim() || !password) {
       res.status(400).json({ error: 'Email and password are required.' });
       return;
     }
@@ -1897,8 +1851,22 @@ async function startServer(): Promise<void> {
     res.json({ logs: getRecentLogs(60, safeLevel) });
   });
 
-  // Global Express error handler
+  // Guarantee every unmatched /api/* route returns JSON instead of SPA HTML
+  app.all('/api/*', (_req, res) => {
+    res.status(404).json({ error: 'API endpoint not found.' });
+  });
+
+  // Global Express JSON error handler (handles malformed JSON + unexpected errors without HTML)
   app.use((err: unknown, req: AuthedRequest, res: Response, _next: NextFunction) => {
+    if (
+      err instanceof SyntaxError &&
+      'status' in err &&
+      (err as { status?: number }).status === 400 &&
+      'body' in err
+    ) {
+      res.status(400).json({ error: 'Invalid JSON request payload.' });
+      return;
+    }
     const message = err instanceof Error ? err.message : 'Internal server error';
     writeLog('error', 'express', message, { requestId: req.requestId });
     res.status(500).json({ error: 'An unexpected server error occurred.' });

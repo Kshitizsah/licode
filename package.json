@@ -10,15 +10,17 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test": "tsx --test src/utils/codeDiagnostics.test.ts src/utils/workspaceSearch.test.ts src/utils/landingGuides.test.ts src/utils/stdinDetector.test.ts src/utils/apiConfig.test.ts server/authUtils.test.ts server/workspaceUtils.test.ts server/perfEngine.test.ts server/ideEngines.test.ts server/interactiveProcess.test.ts"
+    "test": "tsx --test src/utils/codeDiagnostics.test.ts src/utils/workspaceSearch.test.ts src/utils/landingGuides.test.ts src/utils/stdinDetector.test.ts src/utils/apiConfig.test.ts src/utils/safeJson.test.ts server/authUtils.test.ts server/claimAdminService.test.ts server/vercelApi.test.ts server/workspaceUtils.test.ts server/perfEngine.test.ts server/ideEngines.test.ts server/interactiveProcess.test.ts netlify/functions/auth.test.ts"
   },
   "dependencies": {
     "@google/genai": "^3.7.0",
     "@tailwindcss/vite": "^4.3.3",
+    "@types/bcryptjs": "^2.4.6",
     "@types/better-sqlite3": "^9.6.0",
     "@types/prismjs": "^1.26.6",
     "@types/ws": "^8.18.2",
     "@vitejs/plugin-react": "^6.1.1",
+    "bcryptjs": "^3.0.3",
     "better-sqlite3": "^13.2.0",
     "dotenv": "^17.2.3",
     "express": "^4.21.2",

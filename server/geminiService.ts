@@ -1,6 +1,6 @@
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
-import { writeLog } from './logger';
-import { applyLinePatches, hashKey, LruCache, type LinePatch } from './perfEngine';
+import { writeLog } from './logger.ts';
+import { applyLinePatches, hashKey, LruCache, type LinePatch } from './perfEngine.ts';
 
 export interface CodeIssue {
   line: number;

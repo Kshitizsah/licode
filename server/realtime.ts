@@ -1,9 +1,9 @@
 import type { Server as HttpServer } from 'node:http';
 import crypto from 'node:crypto';
 import { WebSocketServer, WebSocket } from 'ws';
-import { db } from './db';
-import { startInteractiveExecution, type InteractiveRunSession } from './interactiveProcess';
-import { writeLog } from './logger';
+import { db } from './db.ts';
+import { startInteractiveExecution, type InteractiveRunSession } from './interactiveProcess.ts';
+import { writeLog } from './logger.ts';
 
 interface PeerInfo {
   clientId: string;

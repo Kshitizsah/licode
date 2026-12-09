@@ -1,21 +1,59 @@
+import crypto from 'node:crypto';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  constantTimeStringEqual,
   evaluateRepoPermissions,
   hashPassword,
   isSafeJiraSiteUrl,
   isValidGitHubFilePath,
   isValidGitHubSegment,
   signSessionToken,
+  validateRegistrationInput,
   verifyPassword,
   verifySessionToken,
-} from './authUtils';
+} from './authUtils.ts';
 
-test('hashPassword and verifyPassword validate matching and reject wrong passwords', () => {
-  const hash = hashPassword('StrongPass!2026');
-  assert.equal(verifyPassword('StrongPass!2026', hash), true);
-  assert.equal(verifyPassword('WrongPass!2026', hash), false);
+test('hashPassword uses bcrypt and verifyPassword validates matching, wrong, and legacy scrypt hashes', () => {
+  const hash1 = hashPassword('StrongPass!2026');
+  const hash2 = hashPassword('StrongPass!2026');
+
+  assert.match(hash1, /^\$2[aby]\$12\$/, 'Expected bcrypt hash with 12 salt rounds');
+  assert.notEqual(hash1, 'StrongPass!2026');
+  assert.notEqual(hash1, hash2, 'Bcrypt hashes must use unique random salts');
+  assert.equal(verifyPassword('StrongPass!2026', hash1), true);
+  assert.equal(verifyPassword('WrongPass!2026', hash1), false);
   assert.equal(verifyPassword('StrongPass!2026', 'malformed-hash'), false);
+
+  // Backward compatibility with legacy scrypt hashes
+  const legacySalt = crypto.randomBytes(16).toString('hex');
+  const legacyDerived = crypto.scryptSync('LegacyPass!2026', legacySalt, 64).toString('hex');
+  const legacyHash = `${legacySalt}:${legacyDerived}`;
+  assert.equal(verifyPassword('LegacyPass!2026', legacyHash), true);
+  assert.equal(verifyPassword('WrongLegacy!2026', legacyHash), false);
+});
+
+test('validateRegistrationInput validates name, email, and password constraints', () => {
+  const ok = validateRegistrationInput({
+    name: '  Alex Rivera  ',
+    email: '  ADMIN@LiCode.dev ',
+    password: 'SecurePassword!2026',
+  });
+  assert.equal(ok.ok, true);
+  if (ok.ok) {
+    assert.equal(ok.name, 'Alex Rivera');
+    assert.equal(ok.email, 'admin@licode.dev');
+  }
+
+  assert.equal(validateRegistrationInput({ name: 'A', email: 'a@b.co', password: 'Password123!' }).ok, false);
+  assert.equal(validateRegistrationInput({ name: 'Alex', email: 'invalid-email', password: 'Password123!' }).ok, false);
+  assert.equal(validateRegistrationInput({ name: 'Alex', email: 'alex@licode.dev', password: 'short' }).ok, false);
+});
+
+test('constantTimeStringEqual compares passcodes safely across equal and different lengths', () => {
+  assert.equal(constantTimeStringEqual('setup-pass-2026', 'setup-pass-2026'), true);
+  assert.equal(constantTimeStringEqual('setup-pass-2026', 'setup-pass-2027'), false);
+  assert.equal(constantTimeStringEqual('short', 'much-longer-passcode'), false);
 });
 
 test('signSessionToken and verifySessionToken roundtrip and reject tampering', () => {

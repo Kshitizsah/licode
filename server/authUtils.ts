@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import bcrypt from 'bcryptjs';
 
 export type GlobalRole = 'admin' | 'developer' | 'viewer';
 export type RepoRole = 'admin' | 'maintainer' | 'developer' | 'viewer';
@@ -13,26 +14,103 @@ export interface SessionPayload {
   exp: number;
 }
 
+export interface RegistrationValidationSuccess {
+  ok: true;
+  name: string;
+  email: string;
+  password: string;
+}
+
+export interface RegistrationValidationFailure {
+  ok: false;
+  error: string;
+}
+
+export type RegistrationValidationResult =
+  | RegistrationValidationSuccess
+  | RegistrationValidationFailure;
+
+const BCRYPT_SALT_ROUNDS = 12;
+const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+
 const SESSION_SECRET =
   process.env.SESSION_SECRET && process.env.SESSION_SECRET.length >= 16
     ? process.env.SESSION_SECRET
     : crypto.randomBytes(32).toString('hex');
 
 export function hashPassword(password: string): string {
-  const salt = crypto.randomBytes(16).toString('hex');
-  const derived = crypto.scryptSync(password, salt, 64).toString('hex');
-  return `${salt}:${derived}`;
+  return bcrypt.hashSync(password, BCRYPT_SALT_ROUNDS);
 }
 
 export function verifyPassword(password: string, storedHash: string): boolean {
+  if (!password || !storedHash || typeof storedHash !== 'string') {
+    return false;
+  }
+
+  // Standard bcrypt hashes ($2a$, $2b$, $2y$)
+  if (/^\$2[aby]\$\d{2}\$/.test(storedHash)) {
+    try {
+      return bcrypt.compareSync(password, storedHash);
+    } catch {
+      return false;
+    }
+  }
+
+  // Backward-compatible verification for legacy scrypt hashes (salt:hex)
   const parts = storedHash.split(':');
   if (parts.length !== 2) return false;
   const [salt, keyHex] = parts;
   if (!salt || !keyHex) return false;
-  const derived = crypto.scryptSync(password, salt, 64);
-  const keyBuf = Buffer.from(keyHex, 'hex');
-  if (derived.length !== keyBuf.length) return false;
-  return crypto.timingSafeEqual(derived, keyBuf);
+  try {
+    const derived = crypto.scryptSync(password, salt, 64);
+    const keyBuf = Buffer.from(keyHex, 'hex');
+    if (derived.length !== keyBuf.length) return false;
+    return crypto.timingSafeEqual(derived, keyBuf);
+  } catch {
+    return false;
+  }
+}
+
+export function constantTimeStringEqual(a: string, b: string): boolean {
+  const hashA = crypto.createHash('sha256').update(a).digest();
+  const hashB = crypto.createHash('sha256').update(b).digest();
+  return crypto.timingSafeEqual(hashA, hashB);
+}
+
+export function validateRegistrationInput(input: {
+  name: unknown;
+  email: unknown;
+  password: unknown;
+}): RegistrationValidationResult {
+  if (typeof input.name !== 'string' || input.name.trim().length < 2) {
+    return { ok: false, error: 'Full name must be at least 2 characters.' };
+  }
+  const normalizedName = input.name.trim();
+  if (normalizedName.length > 80) {
+    return { ok: false, error: 'Full name must be 80 characters or fewer.' };
+  }
+
+  if (typeof input.email !== 'string') {
+    return { ok: false, error: 'Please provide a valid work email address.' };
+  }
+  const normalizedEmail = input.email.trim().toLowerCase();
+  if (normalizedEmail.length > 254 || !EMAIL_PATTERN.test(normalizedEmail)) {
+    return { ok: false, error: 'Please provide a valid work email address.' };
+  }
+
+  if (typeof input.password !== 'string' || input.password.length < 8) {
+    return { ok: false, error: 'Password must be at least 8 characters.' };
+  }
+  if (input.password.length > 128) {
+    return { ok: false, error: 'Password must be 128 characters or fewer.' };
+  }
+
+  return {
+    ok: true,
+    name: normalizedName,
+    email: normalizedEmail,
+    password: input.password,
+  };
 }
 
 export function signSessionToken(

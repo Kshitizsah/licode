@@ -4,8 +4,8 @@ import os from 'node:os';
 import path from 'node:path';
 import Database from 'better-sqlite3';
 import * as esbuild from 'esbuild';
-import { hashKey, LruCache } from './perfEngine';
-import { isPathConfined, normalizeWorkspacePath } from './workspaceUtils';
+import { hashKey, LruCache } from './perfEngine.ts';
+import { isPathConfined, normalizeWorkspacePath } from './workspaceUtils.ts';
 
 export interface ExecutionFileInput {
   path: string;
