@@ -26,15 +26,23 @@ interface SyntaxCodeEditorProps {
   code: string;
   language: string;
   onChange: (nextCode: string) => void;
-  onCursorLineChange?: (line: number) => void;
+  onCursorLineChange?: (line: number, selectionEndLine?: number) => void;
+  onCursorOffsetChange?: (offset: number) => void;
   issues: CodeIssue[];
   peers: CollaboratorPeer[];
   selfClientId?: string | null;
+  activeFilePath?: string;
+  activeTraceLine?: number | null;
+  jumpToLine?: { line: number; seq: number } | null;
+  ghostText?: string;
+  onAcceptGhost?: () => void;
+  onDismissGhost?: () => void;
+  heightClassName?: string;
   readOnly?: boolean;
 }
 
-const LINE_HEIGHT_PX = 24; // Matches Tailwind leading-6 (1.5rem = 24px)
-const EDITOR_PAD_PX = 16; // Matches Tailwind p-4 (1rem = 16px)
+const LINE_HEIGHT_PX = 24;
+const EDITOR_PAD_PX = 16;
 const MAX_LINE_CACHE_ENTRIES = 2000;
 
 function renderPrismTokens(
@@ -65,20 +73,28 @@ export function SyntaxCodeEditor({
   language,
   onChange,
   onCursorLineChange,
+  onCursorOffsetChange,
   issues,
   peers,
   selfClientId,
+  activeFilePath,
+  activeTraceLine = null,
+  jumpToLine = null,
+  ghostText = '',
+  onAcceptGhost,
+  onDismissGhost,
+  heightClassName = 'h-[410px] xl:h-[430px]',
   readOnly = false,
 }: SyntaxCodeEditorProps) {
   const containerRef = useRef<HTMLDivElement>(null);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
   const preRef = useRef<HTMLPreElement>(null);
   const gutterRef = useRef<HTMLDivElement>(null);
 
-  // O(1) per-line syntax highlight memoization cache so unchanged lines are NEVER re-tokenized
   const lineTokenCacheRef = useRef<Map<string, React.ReactNode>>(new Map());
 
   const [scrollTop, setScrollTop] = useState(0);
-  const [viewportHeight, setViewportHeight] = useState(440);
+  const [viewportHeight, setViewportHeight] = useState(430);
 
   useEffect(() => {
     const el = containerRef.current;
@@ -92,8 +108,32 @@ export function SyntaxCodeEditor({
   }, []);
 
   const lines = useMemo(() => code.split('\n'), [code]);
-  // O(N) once per edit; unlocks O(log N) binary-search cursor lookups
   const lineOffsets = useMemo(() => buildLineOffsets(code), [code]);
+
+  // Smooth jump-to-line for Global Search & Algorithm X-Ray stepping
+  useEffect(() => {
+    if (!jumpToLine || !textareaRef.current) return;
+    const targetIdx = Math.max(0, Math.min(lines.length - 1, jumpToLine.line - 1));
+    const targetScroll = Math.max(0, targetIdx * LINE_HEIGHT_PX - viewportHeight / 3);
+    textareaRef.current.scrollTop = targetScroll;
+    if (preRef.current) preRef.current.scrollTop = targetScroll;
+    if (gutterRef.current) gutterRef.current.scrollTop = targetScroll;
+    setScrollTop(targetScroll);
+  }, [jumpToLine, lines.length, viewportHeight]);
+
+  // Auto-scroll gently when Algorithm X-Ray steps to a line outside the current viewport
+  useEffect(() => {
+    if (!activeTraceLine || !textareaRef.current) return;
+    const targetTop = (activeTraceLine - 1) * LINE_HEIGHT_PX;
+    const curTop = textareaRef.current.scrollTop;
+    if (targetTop < curTop || targetTop > curTop + viewportHeight - 64) {
+      const nextScroll = Math.max(0, targetTop - viewportHeight / 3);
+      textareaRef.current.scrollTop = nextScroll;
+      if (preRef.current) preRef.current.scrollTop = nextScroll;
+      if (gutterRef.current) gutterRef.current.scrollTop = nextScroll;
+      setScrollTop(nextScroll);
+    }
+  }, [activeTraceLine, viewportHeight]);
 
   const issueByLine = useMemo(() => {
     const map = new Map<number, CodeIssue['severity']>();
@@ -106,18 +146,24 @@ export function SyntaxCodeEditor({
     return map;
   }, [issues]);
 
+  // Per-file collaborator cursors & selection ranges
   const remotePeersByLine = useMemo(() => {
     const map = new Map<number, CollaboratorPeer[]>();
     for (const peer of peers) {
       if (selfClientId && peer.clientId === selfClientId) continue;
-      const list = map.get(peer.line) ?? [];
-      list.push(peer);
-      map.set(peer.line, list);
+      if (activeFilePath && peer.filePath && peer.filePath !== activeFilePath) continue;
+      const startL = peer.line;
+      const endL = peer.selectionEndLine ? Math.max(startL, peer.selectionEndLine) : startL;
+      const cappedEnd = Math.min(endL, startL + 20);
+      for (let ln = startL; ln <= cappedEnd; ln++) {
+        const list = map.get(ln) ?? [];
+        list.push(peer);
+        map.set(ln, list);
+      }
     }
     return map;
-  }, [peers, selfClientId]);
+  }, [peers, selfClientId, activeFilePath]);
 
-  // O(1) virtualized visible window — renders only ~50 lines regardless of 500 or 50,000 total lines
   const { startIndex, endIndex } = useMemo(
     () => getVisibleLineRange(scrollTop, viewportHeight, LINE_HEIGHT_PX, lines.length, 18),
     [scrollTop, viewportHeight, lines.length]
@@ -138,20 +184,23 @@ export function SyntaxCodeEditor({
 
     const rendered: React.ReactNode[] = [];
     for (let idx = startIndex; idx < endIndex; idx++) {
+      const lineNum = idx + 1;
+      const isTraceLine = activeTraceLine === lineNum;
       const lineText = lines[idx];
+      const traceClass = isTraceLine ? 'bg-amber-500/20 -mx-4 px-4 rounded-xs' : '';
+
       if (!lineText) {
         rendered.push(
-          <span key={idx} className="block h-6">
+          <span key={idx} className={`block h-6 ${traceClass}`}>
             {'\n'}
           </span>
         );
         continue;
       }
 
-      // Skip heavy regex tokenization on pathological single-line minified blobs
       if (lineText.length > 1500) {
         rendered.push(
-          <span key={idx} className="block h-6">
+          <span key={idx} className={`block h-6 ${traceClass}`}>
             {lineText}
           </span>
         );
@@ -167,13 +216,13 @@ export function SyntaxCodeEditor({
       }
 
       rendered.push(
-        <span key={idx} className="block h-6">
+        <span key={idx} className={`block h-6 ${traceClass}`}>
           {nodes}
         </span>
       );
     }
     return rendered;
-  }, [lines, startIndex, endIndex, language]);
+  }, [lines, startIndex, endIndex, language, activeTraceLine]);
 
   const visibleGutterRows = useMemo(() => {
     const rows: React.ReactNode[] = [];
@@ -181,11 +230,14 @@ export function SyntaxCodeEditor({
       const lineNum = idx + 1;
       const sev = issueByLine.get(lineNum);
       const linePeers = remotePeersByLine.get(lineNum);
+      const isTraceLine = activeTraceLine === lineNum;
       rows.push(
         <div
           key={lineNum}
           className={`relative px-3 h-6 flex items-center justify-end gap-1 ${
-            sev === 'error'
+            isTraceLine
+              ? 'bg-amber-500/25 text-amber-500 font-bold'
+              : sev === 'error'
               ? 'bg-red-500/15 text-red-600 dark:text-red-400 font-semibold'
               : sev === 'warning'
               ? 'bg-amber-500/15 text-amber-600 dark:text-amber-400 font-medium'
@@ -204,7 +256,7 @@ export function SyntaxCodeEditor({
       );
     }
     return rows;
-  }, [startIndex, endIndex, issueByLine, remotePeersByLine]);
+  }, [startIndex, endIndex, issueByLine, remotePeersByLine, activeTraceLine]);
 
   const handleScroll = (e: React.UIEvent<HTMLTextAreaElement>) => {
     const target = e.currentTarget;
@@ -218,16 +270,31 @@ export function SyntaxCodeEditor({
     setScrollTop(target.scrollTop);
   };
 
-  // O(log N) binary search cursor line lookup (zero string allocations!)
   const updateCursorLine = (el: HTMLTextAreaElement) => {
-    if (!onCursorLineChange) return;
-    const pos = el.selectionStart ?? 0;
-    onCursorLineChange(findLineAtOffset(lineOffsets, pos));
+    const start = el.selectionStart ?? 0;
+    const end = el.selectionEnd ?? start;
+    if (onCursorOffsetChange) {
+      onCursorOffsetChange(start);
+    }
+    if (onCursorLineChange) {
+      const startLine = findLineAtOffset(lineOffsets, start);
+      const endLine = end > start ? findLineAtOffset(lineOffsets, end) : undefined;
+      onCursorLineChange(startLine, endLine);
+    }
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.key === 'Escape' && ghostText && onDismissGhost) {
+      e.preventDefault();
+      onDismissGhost();
+      return;
+    }
     if (e.key === 'Tab' && !readOnly) {
       e.preventDefault();
+      if (ghostText && onAcceptGhost) {
+        onAcceptGhost();
+        return;
+      }
       const el = e.currentTarget;
       const start = el.selectionStart;
       const end = el.selectionEnd;
@@ -243,7 +310,7 @@ export function SyntaxCodeEditor({
   return (
     <div
       ref={containerRef}
-      className="relative flex h-[410px] xl:h-[430px] w-full overflow-hidden rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0A0F1C]"
+      className={`relative flex ${heightClassName} w-full overflow-hidden rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0A0F1C]`}
     >
       {/* Virtualized O(1) Line Numbers Gutter */}
       <div
@@ -269,6 +336,7 @@ export function SyntaxCodeEditor({
         </pre>
 
         <textarea
+          ref={textareaRef}
           aria-label="Source code editor"
           data-testid="code-editor-textarea"
           value={code}
@@ -277,13 +345,43 @@ export function SyntaxCodeEditor({
           autoCapitalize="off"
           autoComplete="off"
           autoCorrect="off"
-          onChange={(e) => onChange(e.target.value)}
+          onChange={(e) => {
+            onChange(e.target.value);
+            if (onCursorOffsetChange) onCursorOffsetChange(e.target.selectionStart ?? e.target.value.length);
+          }}
           onScroll={handleScroll}
           onKeyDown={handleKeyDown}
           onKeyUp={(e) => updateCursorLine(e.currentTarget)}
           onClick={(e) => updateCursorLine(e.currentTarget)}
           className="code-input absolute inset-0 h-full w-full resize-none overflow-auto whitespace-pre bg-transparent p-4 font-mono text-[13px] leading-6 text-transparent caret-blue-600 dark:caret-blue-400 selection:bg-blue-500/25 focus:outline-none"
         />
+
+        {/* Non-blocking Floating Ghost Autocomplete Bar (Tab to accept, Esc to dismiss) */}
+        {ghostText && !readOnly && (
+          <div
+            role="status"
+            aria-label="Inline ghost autocomplete suggestion"
+            className="absolute bottom-2.5 right-3 z-20 flex items-center gap-2 max-w-[90%] rounded-lg border border-blue-500/40 bg-slate-900/95 px-2.5 py-1.5 text-xs text-slate-200 shadow-lg backdrop-blur-xs"
+          >
+            <span className="font-mono text-[11px] text-slate-400 truncate max-w-[320px]">
+              {ghostText}
+            </span>
+            <button
+              type="button"
+              onClick={onAcceptGhost}
+              className="rounded bg-blue-600 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-white hover:bg-blue-500 cursor-pointer shrink-0"
+            >
+              Tab ↵
+            </button>
+            <button
+              type="button"
+              onClick={onDismissGhost}
+              className="rounded px-1 py-0.5 font-mono text-[10px] text-slate-400 hover:text-white cursor-pointer shrink-0"
+            >
+              Esc
+            </button>
+          </div>
+        )}
       </div>
     </div>
   );

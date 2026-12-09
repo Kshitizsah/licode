@@ -120,6 +120,26 @@ CREATE TABLE IF NOT EXISTS repo_files (
   UNIQUE(repo_id, path),
   FOREIGN KEY (repo_id) REFERENCES repositories(id) ON DELETE CASCADE
 );
+
+CREATE TABLE IF NOT EXISTS workspace_checkpoints (
+  id TEXT PRIMARY KEY,
+  repo_id TEXT NOT NULL,
+  label TEXT NOT NULL,
+  summary TEXT NOT NULL DEFAULT '',
+  snapshot_json TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  FOREIGN KEY (repo_id) REFERENCES repositories(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS code_replays (
+  id TEXT PRIMARY KEY,
+  repo_id TEXT,
+  title TEXT NOT NULL,
+  file_path TEXT NOT NULL,
+  language TEXT NOT NULL,
+  frames_json TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
 `;
 
 db.exec(DATABASE_SCHEMA_SQL);
@@ -425,6 +445,41 @@ const team: Collaborator[] = [
 for (const member of team) {
   console.log(\`\${member.name} (\${member.role}) -> publish=\${canPublishRelease(team, member.id)}\`);
 }`,
+      },
+      { repoId: 'repo-ts-gateway', path: 'web', type: 'folder', language: null, content: '' },
+      {
+        repoId: 'repo-ts-gateway',
+        path: 'web/index.html',
+        type: 'file',
+        language: 'javascript',
+        content: `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <style>
+    body { margin: 0; font-family: system-ui, sans-serif; background: #0b1120; color: #e2e8f0; display: grid; place-items: center; min-height: 100vh; }
+    .card { background: #111827; border: 1px solid #1e293b; border-radius: 14px; padding: 24px 28px; max-width: 380px; width: 100%; }
+    h1 { margin: 0 0 8px; font-size: 18px; }
+    p { margin: 0 0 16px; color: #94a3b8; font-size: 13px; }
+    button { background: #2563eb; color: #fff; border: 0; border-radius: 8px; padding: 9px 14px; font-weight: 600; cursor: pointer; }
+    button:hover { background: #3b82f6; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>LiCode Live Web Preview</h1>
+    <p>Edit HTML, CSS, or JS and watch updates render live in an isolated sandbox.</p>
+    <button id="btn">Clicks: 0</button>
+  </div>
+  <script>
+    let count = 0;
+    document.getElementById('btn').addEventListener('click', (e) => {
+      count += 1;
+      e.target.textContent = 'Clicks: ' + count;
+    });
+  </script>
+</body>
+</html>`,
       },
 
       // Repo 3: Go multi-file project

@@ -9,6 +9,7 @@ import {
   BookOpen,
   Code2,
   FolderGit2,
+  Home,
   LogIn,
   LogOut,
   Menu,
@@ -23,6 +24,7 @@ import { AuthModal } from './components/AuthModal';
 import { DashboardView } from './components/DashboardView';
 import { EditorWorkspace } from './components/EditorWorkspace';
 import { IntegrationsPluginsView } from './components/IntegrationsPluginsView';
+import { LandingPageView } from './components/LandingPageView';
 import { RepositoriesView } from './components/RepositoriesView';
 import type {
   AuthStatusResponse,
@@ -37,6 +39,7 @@ import type {
 import { getLanguageById } from './utils/languages';
 
 const NAV_ITEMS: Array<{ id: WorkspaceView; label: string; icon: React.ComponentType<{ className?: string }> }> = [
+  { id: 'landing', label: 'Overview & Guide', icon: Home },
   { id: 'editor', label: 'Code Editor', icon: Code2 },
   { id: 'dashboard', label: 'Health Dashboard', icon: Activity },
   { id: 'repositories', label: 'Repositories', icon: FolderGit2 },
@@ -45,7 +48,13 @@ const NAV_ITEMS: Array<{ id: WorkspaceView; label: string; icon: React.Component
 ];
 
 export default function App() {
-  const [activeView, setActiveView] = useState<WorkspaceView>('editor');
+  const [activeView, setActiveView] = useState<WorkspaceView>(() => {
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('room') || params.get('replay')) {
+      return 'editor';
+    }
+    return 'landing';
+  });
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [theme, setTheme] = useState<'dark' | 'light'>('dark');
 
@@ -74,6 +83,7 @@ export default function App() {
   const wsRef = useRef<WebSocket | null>(null);
   const activeRepoRef = useRef(activeRepoId);
   activeRepoRef.current = activeRepoId;
+  const activeFileRef = useRef('src/main.py');
   const userRef = useRef(currentUser);
   userRef.current = currentUser;
 
@@ -224,9 +234,17 @@ export default function App() {
             setPeers(msg.participants ?? []);
           } else if (msg.type === 'room:presence') {
             setPeers(msg.participants ?? []);
-          } else if (msg.type === 'doc:update' && typeof msg.code === 'string') {
+          } else if (
+            msg.type === 'doc:update' &&
+            typeof msg.code === 'string' &&
+            (!msg.filePath || msg.filePath === activeFileRef.current)
+          ) {
             setCode(msg.code);
-          } else if (msg.type === 'lang:change' && typeof msg.language === 'string') {
+          } else if (
+            msg.type === 'lang:change' &&
+            typeof msg.language === 'string' &&
+            (!msg.filePath || msg.filePath === activeFileRef.current)
+          ) {
             setLanguage(msg.language);
           }
         } catch {
@@ -264,43 +282,62 @@ export default function App() {
     }
   }, [repositories]);
 
-  const handleCodeChange = (nextCode: string) => {
+  const handleCodeChange = (nextCode: string, filePath?: string) => {
+    const targetFile = filePath || activeFileRef.current;
     setCode(nextCode);
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
       wsRef.current.send(
         JSON.stringify({
           type: 'doc:update',
           roomId: activeRepoId,
+          filePath: targetFile,
           code: nextCode,
         })
       );
     }
   };
 
-  const handleLanguageChange = (nextLang: string) => {
+  const handleLanguageChange = (nextLang: string, filePath?: string) => {
+    const targetFile = filePath || activeFileRef.current;
     setLanguage(nextLang);
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
       wsRef.current.send(
         JSON.stringify({
           type: 'lang:change',
           roomId: activeRepoId,
+          filePath: targetFile,
           language: nextLang,
         })
       );
     }
   };
 
-  const handleCursorLineChange = (line: number) => {
+  const handleCursorLineChange = (line: number, selectionEndLine?: number) => {
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
       wsRef.current.send(
         JSON.stringify({
           type: 'cursor:move',
           roomId: activeRepoId,
+          filePath: activeFileRef.current,
           line,
+          selectionEndLine,
         })
       );
     }
   };
+
+  const handleActiveFileChange = useCallback((filePath: string) => {
+    activeFileRef.current = filePath;
+    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+      wsRef.current.send(
+        JSON.stringify({
+          type: 'file:focus',
+          roomId: activeRepoRef.current,
+          filePath,
+        })
+      );
+    }
+  }, []);
 
   const handleSignOut = () => {
     setAuthToken(null);
@@ -320,16 +357,53 @@ export default function App() {
   const activeNavLabel = NAV_ITEMS.find((item) => item.id === activeView)?.label ?? 'Code Editor';
   const activeRepoName = repositories.find((r) => r.id === activeRepoId)?.name ?? 'workspace';
 
+  const handleOpenDestination = useCallback(
+    (target: Exclude<WorkspaceView, 'landing'> | 'auth') => {
+      if (target === 'auth') {
+        setAuthModalOpen(true);
+        return;
+      }
+      setActiveView(target);
+      window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
+    },
+    []
+  );
+
+  if (activeView === 'landing') {
+    return (
+      <>
+        <Toaster theme={theme} position="bottom-right" richColors />
+        <LandingPageView
+          theme={theme}
+          onToggleTheme={() => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))}
+          currentUser={currentUser}
+          onOpenDestination={handleOpenDestination}
+        />
+        <AuthModal
+          open={authModalOpen}
+          onClose={() => setAuthModalOpen(false)}
+          authStatus={authStatus}
+          onAuthenticated={(token, user) => {
+            setAuthToken(token);
+            setCurrentUser(user);
+            fetchAuthStatus(token);
+            fetchRepos(token);
+          }}
+        />
+      </>
+    );
+  }
+
   return (
     <div className="min-h-screen flex bg-slate-50 text-slate-900 dark:bg-[#0B1120] dark:text-slate-100">
-      <Toaster theme={theme} position="bottom-right" richColors />
+      <Toaster theme={theme} position="top-right" richColors />
 
       {/* Desktop Sidebar Navigation (248px) */}
       <aside className="hidden lg:flex w-[248px] shrink-0 flex-col border-r border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0E1525]">
         <div className="h-16 flex items-center px-5 border-b border-slate-200 dark:border-slate-800">
           <button
             type="button"
-            onClick={() => setActiveView('editor')}
+            onClick={() => setActiveView('landing')}
             className="flex items-center gap-2.5 text-lg font-bold tracking-tight text-slate-900 dark:text-white whitespace-nowrap cursor-pointer"
           >
             <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-blue-600 text-white">
@@ -487,6 +561,7 @@ export default function App() {
               onCodeChange={handleCodeChange}
               onLanguageChange={handleLanguageChange}
               onCursorLineChange={handleCursorLineChange}
+              onActiveFileChange={handleActiveFileChange}
               plugins={plugins}
               peers={peers}
               wsConnected={wsConnected}

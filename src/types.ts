@@ -161,6 +161,8 @@ export interface CollaboratorPeer {
   name: string;
   color: string;
   line: number;
+  selectionEndLine?: number;
+  filePath?: string;
   role: string;
 }
 
@@ -217,5 +219,65 @@ export interface CodexResult {
   suggestedSteps: string[];
 }
 
-export type WorkspaceView = 'editor' | 'dashboard' | 'repositories' | 'integrations' | 'docs';
+export interface TraceStep {
+  step: number;
+  line: number;
+  event: 'line' | 'call' | 'return';
+  funcName: string;
+  locals: Record<string, string>;
+  stack: string[];
+  stdout: string;
+}
+
+export interface TraceExecutionResult {
+  steps: TraceStep[];
+  stdout: string;
+  stderr: string;
+  exitCode: number;
+  durationMs: number;
+  truncated: boolean;
+  runtimeLabel: string;
+}
+
+export interface FixUntilGreenIteration {
+  iteration: number;
+  exitCode: number;
+  stdout: string;
+  stderr: string;
+  durationMs: number;
+  patchSummary: string;
+}
+
+export interface FixUntilGreenResult {
+  passed: boolean;
+  finalCode: string;
+  changed: boolean;
+  iterations: FixUntilGreenIteration[];
+}
+
+export interface CheckpointItem {
+  id: string;
+  repo_id: string;
+  label: string;
+  summary: string;
+  created_at: string;
+}
+
+export interface ReplayFrame {
+  timestamp: number;
+  label: string;
+  code: string;
+}
+
+export interface SavedReplay {
+  id: string;
+  repoId: string | null;
+  title: string;
+  filePath: string;
+  language: string;
+  frames: ReplayFrame[];
+  createdAt: string;
+}
+
+export type WorkspaceView = 'landing' | 'editor' | 'dashboard' | 'repositories' | 'integrations' | 'docs';
 

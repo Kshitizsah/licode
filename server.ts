@@ -28,10 +28,13 @@ import {
 } from './server/db';
 import {
   analyzeAndCorrectCode,
+  generateInlineCompletion,
   runCodexAssistant,
   simulateCodeInCloudSandbox,
+  simulateExecutionTrace,
 } from './server/geminiService';
 import { executeWorkspaceCode } from './server/codeRunner';
+import { buildZipArchive, tracePythonWorkspace } from './server/ideEngines';
 import { getRecentLogs, writeLog, type LogLevel } from './server/logger';
 import { runInstantStaticChecks } from './server/perfEngine';
 import { attachRealtimeCollaboration } from './server/realtime';
@@ -742,6 +745,376 @@ async function startServer(): Promise<void> {
         error: err instanceof Error ? err.message : 'Codex assistant request failed.',
       });
     }
+  });
+
+  // =========================================================================
+  // INLINE GHOST AUTOCOMPLETE (O(1) LRU Cached, Flash-Lite Minimal Thinking)
+  // =========================================================================
+  app.post('/api/complete', async (req, res) => {
+    const { prefix, suffix, language, filePath } = req.body ?? {};
+    if (typeof prefix !== 'string' || prefix.trim().length < 6) {
+      res.json({ completion: '', cacheHit: false });
+      return;
+    }
+    try {
+      const result = await generateInlineCompletion({
+        prefix: prefix.slice(-1500),
+        suffix: typeof suffix === 'string' ? suffix.slice(0, 500) : '',
+        language: typeof language === 'string' ? language.toLowerCase() : 'python',
+        filePath: typeof filePath === 'string' ? filePath : undefined,
+      });
+      res.json(result);
+    } catch {
+      // Never surface autocomplete errors as loud failures while typing
+      res.json({ completion: '', cacheHit: false });
+    }
+  });
+
+  // =========================================================================
+  // ALGORITHM X-RAY (Real Python sys.settrace + Flash-Lite Multi-Lang Trace)
+  // =========================================================================
+  app.post('/api/trace', async (req: AuthedRequest, res) => {
+    const { code, language, repoId, entryPath } = req.body ?? {};
+    if (typeof code !== 'string' || !code.trim()) {
+      res.status(400).json({ error: 'Write code before tracing execution.' });
+      return;
+    }
+    const safeLang = typeof language === 'string' ? language.toLowerCase() : 'python';
+    const start = Date.now();
+
+    const siblingFiles =
+      typeof repoId === 'string'
+        ? (db
+            .prepare("SELECT path, content FROM repo_files WHERE repo_id = ? AND type = 'file'")
+            .all(repoId) as Array<{ path: string; content: string }>)
+        : [];
+
+    try {
+      if (safeLang === 'python') {
+        const traced = await tracePythonWorkspace({
+          code: code.slice(0, 200_000),
+          entryPath: typeof entryPath === 'string' ? entryPath : undefined,
+          workspaceFiles: siblingFiles,
+        });
+        res.json(traced);
+        return;
+      }
+
+      const sim = await simulateExecutionTrace({
+        code: code.slice(0, 80_000),
+        language: safeLang,
+      });
+      res.json({
+        ...sim,
+        durationMs: Date.now() - start,
+        truncated: false,
+        runtimeLabel: `${safeLang.toUpperCase()} AI Execution Tracer`,
+      });
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Unable to trace execution.',
+      });
+    }
+  });
+
+  // =========================================================================
+  // AUTONOMOUS "FIX-UNTIL-GREEN" LOOP (Run -> Diagnose -> Patch -> Re-Run)
+  // =========================================================================
+  app.post('/api/fix-until-green', async (req: AuthedRequest, res) => {
+    const { code, language, repoId, entryPath, stdin, maxIterations } = req.body ?? {};
+    if (typeof code !== 'string' || !code.trim()) {
+      res.status(400).json({ error: 'Code is required for Fix-Until-Green.' });
+      return;
+    }
+    const safeLang = typeof language === 'string' ? language.toLowerCase() : 'python';
+    const limit = Math.max(1, Math.min(3, Number(maxIterations) || 3));
+    const safeEntry = typeof entryPath === 'string' && entryPath.trim() ? entryPath.trim() : `main.${safeLang}`;
+
+    const siblingFiles =
+      typeof repoId === 'string'
+        ? (db
+            .prepare("SELECT path, content FROM repo_files WHERE repo_id = ? AND type = 'file'")
+            .all(repoId) as Array<{ path: string; content: string }>)
+        : [];
+    const fileTreePaths = siblingFiles.map((f) => f.path);
+
+    const iterations: Array<{
+      iteration: number;
+      exitCode: number;
+      stdout: string;
+      stderr: string;
+      durationMs: number;
+      patchSummary: string;
+    }> = [];
+
+    let currentCode = code;
+    let passed = false;
+
+    for (let iter = 1; iter <= limit; iter++) {
+      const execRes = await executeWorkspaceCode({
+        code: currentCode,
+        language: safeLang,
+        entryPath: safeEntry,
+        workspaceFiles: siblingFiles.map((f) => (f.path === safeEntry ? { ...f, content: currentCode } : f)),
+        stdin: typeof stdin === 'string' ? stdin : '',
+      });
+
+      const finalExec =
+        execRes.runtime === 'unsupported'
+          ? {
+              ...(await simulateCodeInCloudSandbox({
+                code: currentCode,
+                language: safeLang,
+                stdin: typeof stdin === 'string' ? stdin : '',
+              })),
+              durationMs: execRes.durationMs,
+            }
+          : execRes;
+
+      if (finalExec.exitCode === 0 && !finalExec.stderr.trim()) {
+        iterations.push({
+          iteration: iter,
+          exitCode: 0,
+          stdout: finalExec.stdout,
+          stderr: finalExec.stderr,
+          durationMs: finalExec.durationMs,
+          patchSummary: iter === 1 ? 'Passed immediately on first run.' : 'All checks green after patch.',
+        });
+        passed = true;
+        break;
+      }
+
+      if (iter === limit) {
+        iterations.push({
+          iteration: iter,
+          exitCode: finalExec.exitCode,
+          stdout: finalExec.stdout,
+          stderr: finalExec.stderr,
+          durationMs: finalExec.durationMs,
+          patchSummary: 'Reached max auto-repair iterations.',
+        });
+        break;
+      }
+
+      try {
+        const codexFix = await runCodexAssistant({
+          prompt: `Fix the exact runtime/assertion error below so ${safeEntry} exits with code 0 cleanly. Return minimal clean fixes.`,
+          activeFilePath: safeEntry,
+          language: safeLang,
+          code: currentCode,
+          fileTreePaths,
+          lastError: finalExec.stderr || finalExec.stdout || `Exited with code ${finalExec.exitCode}`,
+          requestId: req.requestId,
+        });
+
+        iterations.push({
+          iteration: iter,
+          exitCode: finalExec.exitCode,
+          stdout: finalExec.stdout,
+          stderr: finalExec.stderr,
+          durationMs: finalExec.durationMs,
+          patchSummary: codexFix.summary || 'Applied Codex repair patch.',
+        });
+
+        if (codexFix.updatedCode && codexFix.updatedCode.trim() && codexFix.updatedCode !== currentCode) {
+          currentCode = codexFix.updatedCode;
+        } else {
+          break;
+        }
+      } catch (err) {
+        iterations.push({
+          iteration: iter,
+          exitCode: finalExec.exitCode,
+          stdout: finalExec.stdout,
+          stderr: err instanceof Error ? err.message : finalExec.stderr,
+          durationMs: finalExec.durationMs,
+          patchSummary: 'Codex repair step failed.',
+        });
+        break;
+      }
+    }
+
+    res.json({
+      passed,
+      finalCode: currentCode,
+      changed: currentCode !== code,
+      iterations,
+    });
+  });
+
+  // =========================================================================
+  // WORKSPACE CHECKPOINTS & ONE-CLICK ZIP EXPORT
+  // =========================================================================
+  app.get('/api/repos/:id/export.zip', (req, res) => {
+    const repo = db.prepare('SELECT id, slug FROM repositories WHERE id = ?').get(req.params.id) as
+      | { id: string; slug: string }
+      | undefined;
+    if (!repo) {
+      res.status(404).json({ error: 'Repository not found.' });
+      return;
+    }
+
+    const files = db
+      .prepare("SELECT path, content FROM repo_files WHERE repo_id = ? AND type = 'file' ORDER BY path ASC")
+      .all(repo.id) as Array<{ path: string; content: string }>;
+
+    const zipBuffer = buildZipArchive(files);
+    const safeName = repo.slug.replace(/[^a-zA-Z0-9._-]/g, '_') || 'workspace';
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader('Content-Disposition', `attachment; filename="${safeName}.zip"`);
+    res.send(zipBuffer);
+  });
+
+  app.get('/api/repos/:id/checkpoints', (req, res) => {
+    const rows = db
+      .prepare(
+        'SELECT id, repo_id, label, summary, created_at FROM workspace_checkpoints WHERE repo_id = ? ORDER BY created_at DESC LIMIT 25'
+      )
+      .all(req.params.id);
+    res.json({ checkpoints: rows });
+  });
+
+  app.post('/api/repos/:id/checkpoints', (req, res) => {
+    const repoId = req.params.id;
+    const repo = db.prepare('SELECT id FROM repositories WHERE id = ?').get(repoId);
+    if (!repo) {
+      res.status(404).json({ error: 'Repository not found.' });
+      return;
+    }
+    const { label, summary } = req.body ?? {};
+    const files = db
+      .prepare('SELECT path, type, language, content FROM repo_files WHERE repo_id = ? ORDER BY path ASC')
+      .all(repoId);
+
+    const id = crypto.randomUUID();
+    const now = new Date().toISOString();
+    const safeLabel = typeof label === 'string' && label.trim() ? label.trim().slice(0, 80) : `Checkpoint ${now.slice(11, 19)}`;
+    const safeSummary = typeof summary === 'string' ? summary.trim().slice(0, 200) : `${files.length} workspace entries`;
+
+    db.prepare(
+      'INSERT INTO workspace_checkpoints (id, repo_id, label, summary, snapshot_json, created_at) VALUES (?, ?, ?, ?, ?, ?)'
+    ).run(id, repoId, safeLabel, safeSummary, JSON.stringify(files), now);
+
+    const rows = db
+      .prepare(
+        'SELECT id, repo_id, label, summary, created_at FROM workspace_checkpoints WHERE repo_id = ? ORDER BY created_at DESC LIMIT 25'
+      )
+      .all(repoId);
+    res.status(201).json({ checkpointId: id, checkpoints: rows });
+  });
+
+  app.post('/api/repos/:id/checkpoints/:checkpointId/restore', (req, res) => {
+    const { id: repoId, checkpointId } = req.params;
+    const cp = db
+      .prepare('SELECT * FROM workspace_checkpoints WHERE id = ? AND repo_id = ?')
+      .get(checkpointId, repoId) as { snapshot_json: string; label: string } | undefined;
+    if (!cp) {
+      res.status(404).json({ error: 'Checkpoint not found.' });
+      return;
+    }
+
+    const entries = JSON.parse(cp.snapshot_json) as Array<{
+      path: string;
+      type: 'file' | 'folder';
+      language: string | null;
+      content: string;
+    }>;
+
+    const now = new Date().toISOString();
+    const restoreTx = db.transaction(() => {
+      db.prepare('DELETE FROM repo_files WHERE repo_id = ?').run(repoId);
+      const insert = db.prepare(`
+        INSERT INTO repo_files (id, repo_id, path, type, language, content, updated_at, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      for (const entry of entries) {
+        const safePath = normalizeWorkspacePath(entry.path);
+        if (!safePath) continue;
+        insert.run(crypto.randomUUID(), repoId, safePath, entry.type, entry.language ?? null, entry.content ?? '', now, now);
+      }
+    });
+    restoreTx();
+
+    const files = db
+      .prepare('SELECT * FROM repo_files WHERE repo_id = ? ORDER BY type DESC, path ASC')
+      .all(repoId) as Array<{
+      id: string;
+      repo_id: string;
+      path: string;
+      type: 'file' | 'folder';
+      language: string | null;
+      content: string;
+      updated_at: string;
+      created_at: string;
+    }>;
+    res.json({
+      restoredLabel: cp.label,
+      files,
+      tree: buildFileTree(files),
+    });
+  });
+
+  // =========================================================================
+  // SHAREABLE CODE REPLAYS
+  // =========================================================================
+  app.post('/api/replays', (req, res) => {
+    const { repoId, title, filePath, language, frames } = req.body ?? {};
+    if (!Array.isArray(frames) || frames.length === 0) {
+      res.status(400).json({ error: 'Record at least one frame before saving a Code Replay.' });
+      return;
+    }
+    const safeFrames = frames.slice(0, 80).map((f: { timestamp?: number; label?: string; code?: string }) => ({
+      timestamp: Number(f.timestamp) || Date.now(),
+      label: String(f.label || 'Edit').slice(0, 80),
+      code: String(f.code || '').slice(0, 60_000),
+    }));
+
+    const id = crypto.randomUUID().slice(0, 10);
+    const now = new Date().toISOString();
+    db.prepare(
+      'INSERT INTO code_replays (id, repo_id, title, file_path, language, frames_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)'
+    ).run(
+      id,
+      typeof repoId === 'string' ? repoId : null,
+      typeof title === 'string' && title.trim() ? title.trim().slice(0, 80) : 'LiCode Session Replay',
+      typeof filePath === 'string' ? filePath.slice(0, 160) : 'src/main.py',
+      typeof language === 'string' ? language.slice(0, 30) : 'python',
+      JSON.stringify(safeFrames),
+      now
+    );
+
+    res.status(201).json({
+      id,
+      sharePath: `/?replay=${id}`,
+      frameCount: safeFrames.length,
+    });
+  });
+
+  app.get('/api/replays/:id', (req, res) => {
+    const row = db.prepare('SELECT * FROM code_replays WHERE id = ?').get(req.params.id) as
+      | {
+          id: string;
+          repo_id: string | null;
+          title: string;
+          file_path: string;
+          language: string;
+          frames_json: string;
+          created_at: string;
+        }
+      | undefined;
+    if (!row) {
+      res.status(404).json({ error: 'Code Replay not found.' });
+      return;
+    }
+    res.json({
+      id: row.id,
+      repoId: row.repo_id,
+      title: row.title,
+      filePath: row.file_path,
+      language: row.language,
+      frames: JSON.parse(row.frames_json),
+      createdAt: row.created_at,
+    });
   });
 
   // =========================================================================

@@ -2,6 +2,7 @@ import type { Server as HttpServer } from 'node:http';
 import crypto from 'node:crypto';
 import { WebSocketServer, WebSocket } from 'ws';
 import { db } from './db';
+import { startInteractiveExecution, type InteractiveRunSession } from './interactiveProcess';
 import { writeLog } from './logger';
 
 interface PeerInfo {
@@ -9,14 +10,15 @@ interface PeerInfo {
   name: string;
   color: string;
   line: number;
+  selectionEndLine?: number;
+  filePath: string;
   role: string;
 }
 
-interface RoomState {
-  roomId: string;
-  code: string;
-  language: string;
-  version: number;
+interface RepoRoomState {
+  repoId: string;
+  // Per-file live buffers so peers editing different files never overwrite each other
+  fileBuffers: Map<string, { code: string; language: string; version: number }>;
   peers: Map<WebSocket, PeerInfo>;
 }
 
@@ -24,67 +26,135 @@ const PEER_COLORS = ['#3b82f6', '#10b981', '#f59e0b', '#ec4899', '#8b5cf6', '#06
 
 export function attachRealtimeCollaboration(httpServer: HttpServer): WebSocketServer {
   const wss = new WebSocketServer({ server: httpServer, path: '/ws' });
-  const rooms = new Map<string, RoomState>();
+  const rooms = new Map<string, RepoRoomState>();
 
-  function getOrCreateRoom(roomId: string): RoomState {
-    const existing = rooms.get(roomId);
+  function getOrCreateRoom(repoId: string): RepoRoomState {
+    const existing = rooms.get(repoId);
     if (existing) return existing;
 
-    const dbRepo = db
-      .prepare('SELECT code_content, language FROM repositories WHERE id = ? OR slug = ?')
-      .get(roomId, roomId) as { code_content: string; language: string } | undefined;
-
-    const room: RoomState = {
-      roomId,
-      code:
-        dbRepo?.code_content ??
-        `# Welcome to LiCode — Real-Time Room (${roomId})\ndef greet(name):\n    print(f"Hello, {name}!")\n\ngreet("World")`,
-      language: dbRepo?.language ?? 'python',
-      version: 1,
+    const room: RepoRoomState = {
+      repoId,
+      fileBuffers: new Map(),
       peers: new Map(),
     };
-    rooms.set(roomId, room);
+    rooms.set(repoId, room);
     return room;
   }
 
-  function broadcastToRoom(room: RoomState, payload: unknown, exclude?: WebSocket): void {
+  function broadcastToRoom(
+    room: RepoRoomState,
+    payload: unknown,
+    exclude?: WebSocket,
+    onlyFilePath?: string
+  ): void {
     const serialized = JSON.stringify(payload);
-    for (const client of room.peers.keys()) {
-      if (client !== exclude && client.readyState === WebSocket.OPEN) {
-        client.send(serialized);
-      }
+    for (const [client, info] of room.peers.entries()) {
+      if (client === exclude || client.readyState !== WebSocket.OPEN) continue;
+      if (onlyFilePath && info.filePath !== onlyFilePath) continue;
+      client.send(serialized);
     }
   }
 
-  function sendPresence(room: RoomState): void {
+  function sendPresence(room: RepoRoomState): void {
     const participants = Array.from(room.peers.values());
     broadcastToRoom(room, {
       type: 'room:presence',
-      roomId: room.roomId,
+      roomId: room.repoId,
       participants,
     });
   }
 
   wss.on('connection', (ws) => {
     const clientId = crypto.randomUUID().slice(0, 8);
-    let currentRoom: RoomState | null = null;
+    let currentRoom: RepoRoomState | null = null;
+    let activeExec: InteractiveRunSession | null = null;
 
     ws.on('message', (raw) => {
       try {
         const msg = JSON.parse(raw.toString()) as {
           type?: string;
           roomId?: string;
+          repoId?: string;
+          filePath?: string;
+          entryPath?: string;
           name?: string;
           role?: string;
           code?: string;
           language?: string;
+          data?: string;
           line?: number;
+          selectionEndLine?: number;
         };
+
+        if (msg.type === 'exec:start') {
+          if (activeExec) {
+            activeExec.kill();
+            activeExec = null;
+          }
+          const runCode = typeof msg.code === 'string' ? msg.code.slice(0, 250_000) : '';
+          const runLang = typeof msg.language === 'string' ? msg.language.slice(0, 32) : 'python';
+          const entryPath = typeof msg.entryPath === 'string' ? msg.entryPath.slice(0, 180) : undefined;
+          const repoId = typeof msg.repoId === 'string' ? msg.repoId.slice(0, 64) : undefined;
+
+          const workspaceFiles = repoId
+            ? (db
+                .prepare("SELECT path, content FROM repo_files WHERE repo_id = ? AND type = 'file' LIMIT 60")
+                .all(repoId) as Array<{ path: string; content: string }>)
+            : [];
+
+          const sendSafe = (payload: unknown) => {
+            if (ws.readyState === WebSocket.OPEN) {
+              ws.send(JSON.stringify(payload));
+            }
+          };
+
+          void startInteractiveExecution(
+            {
+              code: runCode,
+              language: runLang,
+              entryPath,
+              workspaceFiles,
+            },
+            {
+              onReady: (runtimeLabel) => sendSafe({ type: 'exec:ready', runtimeLabel }),
+              onStdout: (chunk) => sendSafe({ type: 'exec:stdout', data: chunk }),
+              onStderr: (chunk) => sendSafe({ type: 'exec:stderr', data: chunk }),
+              onExit: (info) => {
+                activeExec = null;
+                sendSafe({ type: 'exec:exit', ...info });
+              },
+            }
+          ).then((session) => {
+            if (ws.readyState !== WebSocket.OPEN) {
+              session.kill();
+              return;
+            }
+            activeExec = session;
+          });
+          return;
+        }
+
+        if (msg.type === 'exec:stdin') {
+          activeExec?.sendStdin(typeof msg.data === 'string' ? msg.data : '');
+          return;
+        }
+
+        if (msg.type === 'exec:eof') {
+          activeExec?.sendEof();
+          return;
+        }
+
+        if (msg.type === 'exec:kill') {
+          activeExec?.kill();
+          activeExec = null;
+          return;
+        }
 
         if (msg.type === 'room:join') {
           const safeRoomId = String(msg.roomId || 'repo-py-core').slice(0, 64);
+          const safeFilePath = String(msg.filePath || 'src/main.py').slice(0, 180);
 
-          if (currentRoom && currentRoom.roomId !== safeRoomId) {
+          if (currentRoom && currentRoom.repoId !== safeRoomId) {
             currentRoom.peers.delete(ws);
             sendPresence(currentRoom);
           }
@@ -97,6 +167,7 @@ export function attachRealtimeCollaboration(httpServer: HttpServer): WebSocketSe
             role: String(msg.role || 'developer').slice(0, 20),
             color,
             line: 1,
+            filePath: safeFilePath,
           };
 
           room.peers.set(ws, peer);
@@ -105,66 +176,91 @@ export function attachRealtimeCollaboration(httpServer: HttpServer): WebSocketSe
           ws.send(
             JSON.stringify({
               type: 'room:init',
-              roomId: room.roomId,
+              roomId: room.repoId,
+              filePath: safeFilePath,
               clientId,
-              code: room.code,
-              language: room.language,
-              version: room.version,
               participants: Array.from(room.peers.values()),
             })
           );
 
           sendPresence(room);
-          writeLog('info', 'realtime', 'Peer joined collaboration room', {
-            meta: { roomId: room.roomId, clientId, peerCount: room.peers.size },
+          writeLog('info', 'realtime', 'Peer joined per-file collaboration room', {
+            meta: { roomId: room.repoId, filePath: safeFilePath, clientId, peerCount: room.peers.size },
           });
           return;
         }
 
         if (!currentRoom) return;
 
+        if (msg.type === 'file:focus' && typeof msg.filePath === 'string') {
+          const peer = currentRoom.peers.get(ws);
+          if (peer) {
+            peer.filePath = msg.filePath.slice(0, 180);
+            peer.line = 1;
+            peer.selectionEndLine = undefined;
+            sendPresence(currentRoom);
+          }
+          return;
+        }
+
         if (msg.type === 'doc:update' && typeof msg.code === 'string') {
-          if (msg.code.length > 200_000) return;
-          currentRoom.code = msg.code;
-          currentRoom.version += 1;
+          if (msg.code.length > 250_000) return;
+          const peer = currentRoom.peers.get(ws);
+          const targetFile =
+            typeof msg.filePath === 'string' && msg.filePath.trim()
+              ? msg.filePath.slice(0, 180)
+              : peer?.filePath || 'src/main.py';
 
-          // Persist live edits back to SQLite if this room corresponds to a stored repository
-          db.prepare('UPDATE repositories SET code_content = ?, updated_at = ? WHERE id = ?').run(
-            msg.code,
-            new Date().toISOString(),
-            currentRoom.roomId
-          );
+          const prev = currentRoom.fileBuffers.get(targetFile);
+          const nextVersion = (prev?.version ?? 0) + 1;
+          currentRoom.fileBuffers.set(targetFile, {
+            code: msg.code,
+            language: prev?.language ?? 'python',
+            version: nextVersion,
+          });
 
+          // Broadcast strictly to peers currently viewing the same file (zero cross-file clobbering!)
           broadcastToRoom(
             currentRoom,
             {
               type: 'doc:update',
-              roomId: currentRoom.roomId,
-              code: currentRoom.code,
-              version: currentRoom.version,
+              roomId: currentRoom.repoId,
+              filePath: targetFile,
+              code: msg.code,
+              version: nextVersion,
               senderId: clientId,
             },
-            ws
+            ws,
+            targetFile
           );
           return;
         }
 
         if (msg.type === 'lang:change' && typeof msg.language === 'string') {
-          currentRoom.language = msg.language.slice(0, 30);
-          db.prepare('UPDATE repositories SET language = ?, updated_at = ? WHERE id = ?').run(
-            currentRoom.language,
+          const peer = currentRoom.peers.get(ws);
+          const targetFile =
+            typeof msg.filePath === 'string' && msg.filePath.trim()
+              ? msg.filePath.slice(0, 180)
+              : peer?.filePath || 'src/main.py';
+          const safeLang = msg.language.slice(0, 30);
+
+          db.prepare('UPDATE repo_files SET language = ?, updated_at = ? WHERE repo_id = ? AND path = ?').run(
+            safeLang,
             new Date().toISOString(),
-            currentRoom.roomId
+            currentRoom.repoId,
+            targetFile
           );
           broadcastToRoom(
             currentRoom,
             {
               type: 'lang:change',
-              roomId: currentRoom.roomId,
-              language: currentRoom.language,
+              roomId: currentRoom.repoId,
+              filePath: targetFile,
+              language: safeLang,
               senderId: clientId,
             },
-            ws
+            ws,
+            targetFile
           );
           return;
         }
@@ -172,7 +268,14 @@ export function attachRealtimeCollaboration(httpServer: HttpServer): WebSocketSe
         if (msg.type === 'cursor:move' && typeof msg.line === 'number') {
           const peer = currentRoom.peers.get(ws);
           if (peer) {
-            peer.line = Math.max(1, Math.min(10000, Math.floor(msg.line)));
+            peer.line = Math.max(1, Math.min(50000, Math.floor(msg.line)));
+            peer.selectionEndLine =
+              typeof msg.selectionEndLine === 'number'
+                ? Math.max(1, Math.min(50000, Math.floor(msg.selectionEndLine)))
+                : undefined;
+            if (typeof msg.filePath === 'string' && msg.filePath.trim()) {
+              peer.filePath = msg.filePath.slice(0, 180);
+            }
             sendPresence(currentRoom);
           }
         }
@@ -184,12 +287,13 @@ export function attachRealtimeCollaboration(httpServer: HttpServer): WebSocketSe
     });
 
     ws.on('close', () => {
+      if (activeExec) {
+        activeExec.kill();
+        activeExec = null;
+      }
       if (currentRoom) {
         currentRoom.peers.delete(ws);
         sendPresence(currentRoom);
-        writeLog('info', 'realtime', 'Peer disconnected from room', {
-          meta: { roomId: currentRoom.roomId, clientId, peerCount: currentRoom.peers.size },
-        });
       }
     });
   });

@@ -405,3 +405,161 @@ ${params.code}
   sandboxCache.set(key, result);
   return { ...result, cacheHit: false };
 }
+
+const completionCache = new LruCache<string, string>(256);
+
+/**
+ * Ultra-fast inline ghost-text autocomplete using Flash-Lite minimal thinking + O(1) LRU cache.
+ */
+export async function generateInlineCompletion(params: {
+  prefix: string;
+  suffix: string;
+  language: string;
+  filePath?: string;
+}): Promise<{ completion: string; cacheHit: boolean }> {
+  const trimmedPrefix = params.prefix.slice(-1200);
+  const trimmedSuffix = params.suffix.slice(0, 400);
+  const cacheKey = hashKey('ghost-v1', params.language, trimmedPrefix, trimmedSuffix);
+  const cached = completionCache.get(cacheKey);
+  if (cached !== undefined) {
+    return { completion: cached, cacheHit: true };
+  }
+
+  const ai = getAiClient();
+  const response = await ai.models.generateContent({
+    model: FAST_MODEL,
+    contents: `Complete the code at <CURSOR> in ${params.language} (${params.filePath || 'file'}).
+Return ONLY 1 short line (or at most 2 lines) to insert directly at <CURSOR>. Do NOT repeat text before <CURSOR>. If no obvious completion exists, return empty string.
+
+Code before <CURSOR>:
+${trimmedPrefix}
+<CURSOR>
+Code after <CURSOR>:
+${trimmedSuffix}`,
+    config: {
+      thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+      systemInstruction:
+        'You are an ultra-fast inline IDE autocomplete engine. Return JSON with a single short "completion" string that continues seamlessly from <CURSOR>. Never wrap in markdown fences.',
+      responseMimeType: 'application/json',
+      responseSchema: {
+        type: Type.OBJECT,
+        properties: {
+          completion: { type: Type.STRING },
+        },
+        required: ['completion'],
+      },
+    },
+  });
+
+  const rawText = (response.text ?? '').trim();
+  const parsed = rawText ? (JSON.parse(rawText) as { completion?: string }) : {};
+  const completion = typeof parsed.completion === 'string' ? parsed.completion.slice(0, 220) : '';
+  completionCache.set(cacheKey, completion);
+  return { completion, cacheHit: false };
+}
+
+/**
+ * Flash-Lite step trace fallback for non-Python languages in Algorithm X-Ray.
+ */
+export async function simulateExecutionTrace(params: {
+  code: string;
+  language: string;
+}): Promise<{
+  steps: Array<{
+    step: number;
+    line: number;
+    event: 'line' | 'call' | 'return';
+    funcName: string;
+    locals: Record<string, string>;
+    stack: string[];
+    stdout: string;
+  }>;
+  stdout: string;
+  stderr: string;
+  exitCode: number;
+}> {
+  const ai = getAiClient();
+  const response = await withRetry(() =>
+    ai.models.generateContent({
+      model: FAST_MODEL,
+      contents: `Trace the execution of this line-numbered ${params.language} program step by step (max 25 key steps).
+Return JSON with steps (step, line, event, funcName, localsJson as JSON object string of key variables, stack array, cumulative stdout), final stdout, stderr, and exitCode.
+
+${addLineNumbers(params.code)}`,
+      config: {
+        thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            steps: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  step: { type: Type.INTEGER },
+                  line: { type: Type.INTEGER },
+                  event: { type: Type.STRING, enum: ['line', 'call', 'return'] },
+                  funcName: { type: Type.STRING },
+                  localsJson: { type: Type.STRING },
+                  stack: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  stdout: { type: Type.STRING },
+                },
+                required: ['step', 'line', 'event', 'funcName', 'localsJson', 'stack', 'stdout'],
+              },
+            },
+            stdout: { type: Type.STRING },
+            stderr: { type: Type.STRING },
+            exitCode: { type: Type.INTEGER },
+          },
+          required: ['steps', 'stdout', 'stderr', 'exitCode'],
+        },
+      },
+    })
+  );
+
+  const rawText = (response.text ?? '').trim();
+  const parsed = JSON.parse(rawText) as {
+    steps: Array<{
+      step: number;
+      line: number;
+      event: 'line' | 'call' | 'return';
+      funcName: string;
+      localsJson: string;
+      stack: string[];
+      stdout: string;
+    }>;
+    stdout: string;
+    stderr: string;
+    exitCode: number;
+  };
+
+  return {
+    steps: (parsed.steps ?? []).map((s, i) => {
+      let locals: Record<string, string> = {};
+      try {
+        const obj = JSON.parse(s.localsJson || '{}');
+        if (obj && typeof obj === 'object') {
+          for (const [k, v] of Object.entries(obj)) {
+            locals[k] = String(v);
+          }
+        }
+      } catch {
+        locals = {};
+      }
+      return {
+        step: i + 1,
+        line: s.line,
+        event: s.event,
+        funcName: s.funcName || 'main',
+        locals,
+        stack: Array.isArray(s.stack) ? s.stack : ['main'],
+        stdout: s.stdout || '',
+      };
+    }),
+    stdout: parsed.stdout || '',
+    stderr: parsed.stderr || '',
+    exitCode: typeof parsed.exitCode === 'number' ? parsed.exitCode : 0,
+  };
+}
+

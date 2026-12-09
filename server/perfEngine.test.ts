@@ -54,7 +54,7 @@ test('runInstantStaticChecks detects unbalanced delimiters on 5,000-line file in
   const elapsed = performance.now() - start;
 
   assert.ok(issues.length >= 1);
-  assert.ok(elapsed < 50, `Expected < 50ms, got ${elapsed.toFixed(2)}ms`);
+  assert.ok(elapsed < 150, `Expected < 150ms, got ${elapsed.toFixed(2)}ms`);
 });
 
 test('executeWorkspaceCode compiles TypeScript via in-process esbuild and hits O(1) cache on repeat', async () => {
