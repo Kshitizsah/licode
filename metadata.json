@@ -1,0 +1,6 @@
+{
+  "name": "LiCode",
+  "description": "AI-powered collaborative code editor, real-time debugger, automated code corrector, and DevOps health platform.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
