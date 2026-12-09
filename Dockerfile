@@ -1,7 +1,7 @@
 # Production Dockerfile for hosting the LiCode full-stack Node.js backend
 # (Express API + WebSocket live collaboration & interactive terminal + SQLite + native sandboxes)
 # Compatible with Render, Railway, Fly.io, and Google Cloud Run.
-FROM node:20-bookworm-slim
+FROM node:22-bookworm-slim
 
 # Install native language runtimes used by LiCode's isolated execution sandbox
 RUN apt-get update && apt-get install -y --no-install-recommends \
