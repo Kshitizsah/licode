@@ -4,7 +4,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { GlobalRole, RepoRole } from './authUtils.ts';
 
-const DATA_DIR = path.resolve(process.cwd(), 'data');
+const DATA_DIR = process.env.LICODE_DATA_DIR?.trim()
+  ? path.resolve(process.env.LICODE_DATA_DIR.trim())
+  : path.resolve(process.cwd(), 'data');
 if (!fs.existsSync(DATA_DIR)) {
   fs.mkdirSync(DATA_DIR, { recursive: true });
 }

@@ -1,0 +1,11 @@
+node_modules
+dist
+.git
+.env
+.env.local
+data/*.sqlite
+data/*.sqlite-wal
+data/*.sqlite-shm
+.playwright-cli
+.aistudio
+*.log

@@ -1,0 +1,26 @@
+services:
+  - type: web
+    name: licode-fullstack
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: SESSION_SECRET
+        generateValue: true
+      - key: LICODE_DATA_DIR
+        value: /var/data
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: LICODE_ADMIN_PASSCODE
+        sync: false
+      - key: APP_URL
+        sync: false
+      - key: CORS_ORIGIN
+        sync: false
+    disk:
+      name: licode-sqlite-data
+      mountPath: /var/data
+      sizeGB: 1
