@@ -49,7 +49,18 @@ interface AuthedRequest extends Request {
   requestId?: string;
 }
 
-const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3000;
+
+function getAllowedCorsOrigins(): Set<string> {
+  const raw = process.env.CORS_ORIGIN?.trim() || '';
+  if (!raw) return new Set();
+  return new Set(
+    raw
+      .split(',')
+      .map((s) => s.trim().replace(/\/+$/, ''))
+      .filter(Boolean)
+  );
+}
 
 function getAppBaseUrl(): string {
   const configured = process.env.APP_URL?.trim();
@@ -116,6 +127,25 @@ function formatPublicUser(u: DbUser) {
 async function startServer(): Promise<void> {
   const app = express();
   app.set('trust proxy', 1);
+
+  const allowedCorsOrigins = getAllowedCorsOrigins();
+  if (allowedCorsOrigins.size > 0) {
+    app.use((req, res, next) => {
+      const origin = typeof req.headers.origin === 'string' ? req.headers.origin.replace(/\/+$/, '') : '';
+      if (origin && allowedCorsOrigins.has(origin)) {
+        res.setHeader('Access-Control-Allow-Origin', origin);
+        res.setHeader('Vary', 'Origin');
+        res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
+        res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+      }
+      if (req.method === 'OPTIONS') {
+        res.status(204).end();
+        return;
+      }
+      next();
+    });
+  }
+
   app.use(express.json({ limit: '1mb' }));
   app.use(attachRequestContext);
 

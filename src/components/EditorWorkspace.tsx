@@ -51,6 +51,7 @@ import {
   runInstantLocalDiagnostics,
   runPluginDiagnostics,
 } from '../utils/codeDiagnostics';
+import { resolveApiUrl, resolveWsUrl } from '../utils/apiConfig';
 import { detectLanguageFromFilename, getLanguageById, SUPPORTED_LANGUAGES } from '../utils/languages';
 import { detectProgramNeedsInput } from '../utils/stdinDetector';
 import { replaceInContent, type RunMetricPoint } from '../utils/workspaceSearch';
@@ -688,8 +689,7 @@ export function EditorWorkspace({
           resolve(execWsRef.current);
           return;
         }
-        const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-        const ws = new WebSocket(`${protocol}//${window.location.host}/ws`);
+        const ws = new WebSocket(resolveWsUrl('/ws'));
         execWsRef.current = ws;
 
         ws.addEventListener('open', () => resolve(ws), { once: true });
@@ -1135,7 +1135,7 @@ export function EditorWorkspace({
   const handleExportZip = () => {
     if (!activeRepoId) return;
     const link = document.createElement('a');
-    link.href = `/api/repos/${encodeURIComponent(activeRepoId)}/export.zip`;
+    link.href = resolveApiUrl(`/api/repos/${encodeURIComponent(activeRepoId)}/export.zip`);
     link.download = `${activeRepoId}.zip`;
     link.click();
     toast.success('Downloading workspace ZIP archive...');

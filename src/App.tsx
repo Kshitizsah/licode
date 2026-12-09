@@ -36,6 +36,7 @@ import type {
   UserProfile,
   WorkspaceView,
 } from './types';
+import { isAllowedOAuthOrigin, resolveWsUrl } from './utils/apiConfig';
 import { getLanguageById } from './utils/languages';
 
 const NAV_ITEMS: Array<{ id: WorkspaceView; label: string; icon: React.ComponentType<{ className?: string }> }> = [
@@ -180,11 +181,7 @@ export default function App() {
   // Listen for OAuth popup postMessage callbacks
   useEffect(() => {
     const onMessage = (event: MessageEvent) => {
-      if (
-        !event.origin.endsWith('.run.app') &&
-        !event.origin.includes('localhost') &&
-        event.origin !== window.location.origin
-      ) {
+      if (!isAllowedOAuthOrigin(event.origin, window.location.origin)) {
         return;
       }
       if (event.data?.type === 'OAUTH_AUTH_SUCCESS' && event.data.token && event.data.user) {
@@ -210,8 +207,7 @@ export default function App() {
     let reconnectTimer: number | undefined;
 
     const connect = () => {
-      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const socket = new WebSocket(`${protocol}//${window.location.host}/ws`);
+      const socket = new WebSocket(resolveWsUrl('/ws'));
       wsRef.current = socket;
 
       socket.addEventListener('open', () => {
